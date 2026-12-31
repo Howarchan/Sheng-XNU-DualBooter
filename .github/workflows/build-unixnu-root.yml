@@ -1,0 +1,187 @@
+name: build-unixnu-root-macos27
+
+# Free GitHub macOS cloud runner workflow to build a complete 512 GiB 'unixnu' partition root image
+# (unixnu-root.img, Android sparse) using Apple's official UniversalMac_27.3_26C5035r_Restore.ipsw
+# via remote HTTP range extraction (no need to store the 27 GB IPSW on runner disk).
+# Output is zstd-compressed and split into 1500 MiB parts, each uploaded as its own artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      partition_gib:
+        description: "GPT unixnu partition size in GiB (MUST match macos_partition_gib used in boot-dualboot-16gb, >= 64)"
+        type: string
+        default: "512"
+      sheng_ref:
+        description: "UniXNU/UniXNU-sheng git ref (MUST match the ref used in boot-dualboot-16gb)"
+        type: string
+        default: "v1.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build-root:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_IPSW_JOBS: "16"
+    steps:
+      - name: Install tools
+        run: brew install zstd blacktop/tap/ipsw
+
+      - name: Checkout UniXNU, UniXNU-sheng, and DualBooter
+        run: |
+          git init UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch --depth 1 origin 45d3308c932cc32ee3b604900ed4e347a4ba59d1
+          git -C UniXNU checkout --detach FETCH_HEAD
+
+          git init UniXNU-sheng
+          git -C UniXNU-sheng remote add origin https://github.com/UniXNU/UniXNU-sheng.git
+          git -C UniXNU-sheng fetch --depth 1 origin "refs/tags/${{ inputs.sheng_ref }}:refs/tags/${{ inputs.sheng_ref }}" || git -C UniXNU-sheng fetch --depth 1 origin "${{ inputs.sheng_ref }}"
+          git -C UniXNU-sheng checkout --detach FETCH_HEAD
+
+          git clone --depth 1 https://github.com/lihaoyun6/Sheng-XNU-DualBooter.git DualBooter
+
+      - name: Verify signed root policies exist
+        run: |
+          ls -la UniXNU-sheng/scripts/policies/macos-27.3-26C5035r/OS
+          ls -la UniXNU-sheng/scripts/policies/macos-27.3-26C5035r/SystemOS
+          ls -la UniXNU-sheng/scripts/policies/macos-27.3-26C5035r/App
+          test -f UniXNU-sheng/scripts/make-userdata-full.py
+          df -h .
+
+      - name: Build unixnu-root.img (512 GiB Android sparse, verified against signed root policies)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          IPSW_URL=$(python3 -c "import tomllib; d=tomllib.load(open('UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml','rb')); print(d['ipsw']['url'])")
+          echo "Using official IPSW: $IPSW_URL"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          python3 DualBooter/tools/make_unixnu_root.py \
+            --unixnu "$PWD/UniXNU" \
+            --device "$PWD/UniXNU-sheng" \
+            --os macos-27 \
+            --ipsw "$IPSW_URL" \
+            --partition-gib "${{ inputs.partition_gib }}" \
+            --output "$GITHUB_WORKSPACE/out/unixnu-root.img"
+          ls -lh "$GITHUB_WORKSPACE/out/unixnu-root.img"
+          df -h .
+
+      - name: Clean intermediates, compress and split into 1500 MiB chunks
+        run: |
+          rm -rf UniXNU/out "$GITHUB_WORKSPACE/UniXNU/out" 2>/dev/null || true
+          mkdir -p parts
+          zstd -T0 -3 -o "$GITHUB_WORKSPACE/out/unixnu-root.img.zst" "$GITHUB_WORKSPACE/out/unixnu-root.img"
+          rm -f "$GITHUB_WORKSPACE/out/unixnu-root.img"
+          shasum -a 256 "$GITHUB_WORKSPACE/out/unixnu-root.img.zst" > parts/unixnu-root.img.zst.sha256
+          split -b 1500m -d -a 2 "$GITHUB_WORKSPACE/out/unixnu-root.img.zst" parts/unixnu-root.img.zst.part-
+          rm -f "$GITHUB_WORKSPACE/out/unixnu-root.img.zst"
+          (cd parts && shasum -a 256 unixnu-root.img.zst.part-* > parts.sha256 && ls -lh)
+
+      - name: Upload checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-checksums
+          path: |
+            parts/unixnu-root.img.zst.sha256
+            parts/parts.sha256
+          retention-days: 14
+
+      - name: Upload part-00
+        if: hashFiles('parts/unixnu-root.img.zst.part-00') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-00
+          path: parts/unixnu-root.img.zst.part-00
+          retention-days: 14
+
+      - name: Upload part-01
+        if: hashFiles('parts/unixnu-root.img.zst.part-01') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-01
+          path: parts/unixnu-root.img.zst.part-01
+          retention-days: 14
+
+      - name: Upload part-02
+        if: hashFiles('parts/unixnu-root.img.zst.part-02') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-02
+          path: parts/unixnu-root.img.zst.part-02
+          retention-days: 14
+
+      - name: Upload part-03
+        if: hashFiles('parts/unixnu-root.img.zst.part-03') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-03
+          path: parts/unixnu-root.img.zst.part-03
+          retention-days: 14
+
+      - name: Upload part-04
+        if: hashFiles('parts/unixnu-root.img.zst.part-04') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-04
+          path: parts/unixnu-root.img.zst.part-04
+          retention-days: 14
+
+      - name: Upload part-05
+        if: hashFiles('parts/unixnu-root.img.zst.part-05') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-05
+          path: parts/unixnu-root.img.zst.part-05
+          retention-days: 14
+
+      - name: Upload part-06
+        if: hashFiles('parts/unixnu-root.img.zst.part-06') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-06
+          path: parts/unixnu-root.img.zst.part-06
+          retention-days: 14
+
+      - name: Upload part-07
+        if: hashFiles('parts/unixnu-root.img.zst.part-07') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-07
+          path: parts/unixnu-root.img.zst.part-07
+          retention-days: 14
+
+      - name: Upload part-08
+        if: hashFiles('parts/unixnu-root.img.zst.part-08') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-08
+          path: parts/unixnu-root.img.zst.part-08
+          retention-days: 14
+
+      - name: Upload part-09
+        if: hashFiles('parts/unixnu-root.img.zst.part-09') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-09
+          path: parts/unixnu-root.img.zst.part-09
+          retention-days: 14
+
+      - name: Upload part-10
+        if: hashFiles('parts/unixnu-root.img.zst.part-10') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-10
+          path: parts/unixnu-root.img.zst.part-10
+          retention-days: 14
+
+      - name: Upload part-11
+        if: hashFiles('parts/unixnu-root.img.zst.part-11') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: unixnu-root-${{ inputs.partition_gib }}gib-part-11
+          path: parts/unixnu-root.img.zst.part-11
+          retention-days: 14
