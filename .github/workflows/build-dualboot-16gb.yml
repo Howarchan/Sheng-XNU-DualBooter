@@ -126,22 +126,20 @@ jobs:
             echo "::error::macos_partition_gib must be integer >= 64" >&2
             exit 1
           fi
-          args=(device --partition-gib "$MACOS_PARTITION_GIB" --report "$RUNNER_TEMP/unixnu-patch.json" --github-output "$GITHUB_OUTPUT")
-          if [ -n "$INPUT_DATA_GIB" ]; then
-            args+=(--data-gib "$INPUT_DATA_GIB")
-          fi
-          python3 tools/patch_unixnu_sheng.py "${args[@]}"
-
           if [ -n "$CUSTOM_FIRST_LBA" ] && [ -n "$CUSTOM_LAST_LBA" ]; then
-            echo "Overriding [userdata] LBA bounds with real 1TB tablet GPT values: $CUSTOM_FIRST_LBA..$CUSTOM_LAST_LBA (sector $INPUT_LBA_BYTES)"
+            echo "Using real 1TB tablet GPT LBA bounds: $CUSTOM_FIRST_LBA..$CUSTOM_LAST_LBA (sector $INPUT_LBA_BYTES)"
             python3 - <<'PY'
-          import json, os, re, tomllib
+          import json, os, re, sys, tomllib
           from pathlib import Path
+
+          sys.path.insert(0, str(Path('tools').resolve()))
+          import patch_unixnu_sheng as pus
 
           first_lba = int(os.environ['CUSTOM_FIRST_LBA'])
           last_lba = int(os.environ['CUSTOM_LAST_LBA'])
           lba_bytes = int(os.environ['INPUT_LBA_BYTES'])
           part_gib = int(os.environ['MACOS_PARTITION_GIB'])
+          data_gib = int(os.environ['INPUT_DATA_GIB']) if os.environ.get('INPUT_DATA_GIB') else part_gib - 20
 
           if last_lba < first_lba:
               raise SystemExit(f"Invalid LBA range: {first_lba}..{last_lba}")
@@ -151,6 +149,7 @@ jobs:
               raise SystemExit(f"Real LBA span {actual_bytes} B < requested {expected_bytes} B")
 
           board_path = Path('device/board.toml')
+          root_layout_path = Path('device/drivers/ShengUfs/RootLayout.h')
           lines = board_path.read_text(encoding='utf-8').splitlines(keepends=True)
           section = None
           out = []
@@ -167,20 +166,39 @@ jobs:
                       body = f'"last_lba" = {last_lba}'
                   elif re.match(r'^\s*"?lba_bytes"?\s*=', body):
                       body = f'"lba_bytes" = {lba_bytes}'
+              body = re.sub(r'^(\s*"?data_gib"?\s*=\s*)\d+', rf'\g<1>{data_gib}', body)
               out.append(body + nl)
           board_text = ''.join(out)
-          tomllib.loads(board_text)
+          parsed = tomllib.loads(board_text)
+          assert int(parsed['userdata']['first_lba']) == first_lba
+          assert int(parsed['userdata']['last_lba']) == last_lba
           board_path.write_text(board_text, encoding='utf-8')
+          root_layout_path.write_text(pus.patch_root_layout_text(root_layout_path.read_text(encoding='utf-8')), encoding='utf-8')
 
+          rep = {
+              'device_dir': 'device',
+              'partition_gib': part_gib,
+              'data_gib': data_gib,
+              'unixnu_first_lba': first_lba,
+              'unixnu_last_lba': last_lba,
+              'lba_bytes': lba_bytes,
+              'unixnu_bytes': actual_bytes,
+              'custom_lba_override': True,
+          }
           rep_path = Path(os.environ['RUNNER_TEMP']) / 'unixnu-patch.json'
-          rep = json.loads(rep_path.read_text(encoding='utf-8'))
-          rep['unixnu_first_lba'] = first_lba
-          rep['unixnu_last_lba'] = last_lba
-          rep['lba_bytes'] = lba_bytes
-          rep['custom_lba_override'] = True
           rep_path.write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
-          print(f'Overridden board.toml [userdata] to {first_lba}..{last_lba} ({actual_bytes/(1<<30):.2f} GiB)')
+          gh_out = Path(os.environ['GITHUB_OUTPUT'])
+          with gh_out.open('a', encoding='utf-8') as f:
+              for k in ('partition_gib', 'data_gib', 'unixnu_first_lba', 'unixnu_last_lba', 'unixnu_bytes'):
+                  f.write(f'{k}={rep[k]}\n')
+          print(f'Patched board.toml & RootLayout.h directly for 1TB GPT LBA {first_lba}..{last_lba} ({actual_bytes/(1<<30):.2f} GiB), data_gib={data_gib}')
           PY
+          else
+            args=(device --partition-gib "$MACOS_PARTITION_GIB" --report "$RUNNER_TEMP/unixnu-patch.json" --github-output "$GITHUB_OUTPUT")
+            if [ -n "$INPUT_DATA_GIB" ]; then
+              args+=(--data-gib "$INPUT_DATA_GIB")
+            fi
+            python3 tools/patch_unixnu_sheng.py "${args[@]}"
           fi
 
       - name: Select Xcode
