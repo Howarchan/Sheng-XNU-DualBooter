@@ -1,0 +1,345 @@
+name: package-dualboot-sheng-16gb
+
+# Customized dual-boot image builder for Xiaomi Pad 6S Pro (sheng, 16GB+1TB, CN OS3.0.306)
+# Based on lihaoyun6/Sheng-XNU-DualBooter with 3 safety upgrades:
+#   1) Default UniXNU-sheng ref pinned to v1.1.0 (avoids v1.1.2 Issue #394 verify_swap boot hang)
+#   2) Supports overriding board.toml [userdata] first_lba / last_lba from your 1TB tablet's real GPT plan.json
+#   3) Exports official boot-16gb.img + selector.bin so China OS3.0.306 stock boot.img can also be packed locally
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_sheng_ref:
+        description: "UniXNU-sheng ref (v1.1.0 recommended to avoid #394 regression; or main once fixed)"
+        type: string
+        default: "v1.1.0"
+      os:
+        description: "OS profile"
+        type: choice
+        options: ["macos"]
+        default: "macos"
+      page_size:
+        description: "CPU page size"
+        type: choice
+        options: ["16k"]
+        default: "16k"
+      ram:
+        description: "UEFI RAM target"
+        type: choice
+        options: ["16gb", "all", "12gb", "8gb"]
+        default: "16gb"
+      macos_partition_gib:
+        description: "GPT partition size in GiB reserved for macOS 'unixnu' (>=64; 512 for this 1TB tablet)"
+        type: string
+        default: "512"
+      data_size_gib:
+        description: "APFS Data size in GiB (empty = macos_partition_gib - 20 -> 492 for 512 GiB)"
+        type: string
+        default: ""
+      custom_first_lba:
+        description: "Optional: real unixnu first_lba from your 1TB tablet's partition.py plan.json"
+        type: string
+        default: ""
+      custom_last_lba:
+        description: "Optional: real unixnu last_lba from your 1TB tablet's partition.py plan.json"
+        type: string
+        default: ""
+      lba_bytes:
+        description: "Logical sector size in bytes (4096 for sheng UFS)"
+        type: string
+        default: "4096"
+      stock_boot_url:
+        description: "Optional: HTTPS URL to stock boot.img (leave empty to use extracted porting-inputs/boot.img; you can also repack locally with China 306 boot.img!)"
+        type: string
+        default: ""
+      stock_boot_sha256:
+        description: "Required SHA-256 if stock_boot_url is provided"
+        type: string
+        default: ""
+      init_data:
+        description: "Create a NEW installation seed if no saved seed exists"
+        type: boolean
+        default: true
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed (empty = secret UNIXNU_UNIQUE_CHIP_ID or default 00000001)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out UniXNU-sheng (pinned stable ref)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.unixnu_sheng_ref }}
+          path: device
+          submodules: recursive
+
+      - name: Check out UniXNU and align companion-pins.toml commit
+        run: |
+          U_SHA=$(python3 -c "import tomllib; print(tomllib.load(open('device/configs/companion-pins.toml','rb'))['companion']['unixnu']['commit'])")
+          echo "Checking out pinned UniXNU commit: $U_SHA"
+          git init UniXNU
+          git -C UniXNU remote add origin https://github.com/UniXNU/UniXNU.git
+          git -C UniXNU fetch --depth 1 origin "$U_SHA"
+          git -C UniXNU checkout --detach FETCH_HEAD
+          git -C UniXNU submodule update --init --recursive --depth 1
+
+      - name: Check out NativeMetal and align companion-pins.toml commit
+        run: |
+          NM_SHA=$(python3 -c "import tomllib; print(tomllib.load(open('device/configs/companion-pins.toml','rb'))['companion']['nativemetal']['commit'])")
+          echo "Checking out pinned NativeMetal commit: $NM_SHA"
+          git init NativeMetal
+          git -C NativeMetal remote add origin https://github.com/UniXNU/NativeMetal.git
+          git -C NativeMetal fetch --depth 1 origin "$NM_SHA"
+          git -C NativeMetal checkout --detach FETCH_HEAD
+
+      - name: Check out uefi-sheng (pinned official commit)
+        run: |
+          UEFI_SHA=$(python3 -c "import tomllib; print(tomllib.load(open('device/configs/companion-pins.toml','rb'))['companion']['uefi']['commit'])")
+          echo "Checking out pinned uefi-sheng commit: $UEFI_SHA"
+          git init uefi-sheng
+          git -C uefi-sheng remote add origin https://github.com/UniXNU/uefi-sheng.git
+          git -C uefi-sheng fetch --depth 1 origin "$UEFI_SHA"
+          git -C uefi-sheng checkout --detach FETCH_HEAD
+
+      - name: Patch UniXNU-sheng for dedicated 'unixnu' partition
+        id: dualpatches
+        env:
+          MACOS_PARTITION_GIB: ${{ inputs.macos_partition_gib }}
+          INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
+          CUSTOM_FIRST_LBA: ${{ inputs.custom_first_lba }}
+          CUSTOM_LAST_LBA: ${{ inputs.custom_last_lba }}
+          INPUT_LBA_BYTES: ${{ inputs.lba_bytes }}
+        run: |
+          if ! [[ "$MACOS_PARTITION_GIB" =~ ^[0-9]+$ ]] || [ "$MACOS_PARTITION_GIB" -lt 64 ]; then
+            echo "::error::macos_partition_gib must be integer >= 64" >&2
+            exit 1
+          fi
+          args=(device --partition-gib "$MACOS_PARTITION_GIB" --report "$RUNNER_TEMP/unixnu-patch.json" --github-output "$GITHUB_OUTPUT")
+          if [ -n "$INPUT_DATA_GIB" ]; then
+            args+=(--data-gib "$INPUT_DATA_GIB")
+          fi
+          python3 tools/patch_unixnu_sheng.py "${args[@]}"
+
+          if [ -n "$CUSTOM_FIRST_LBA" ] && [ -n "$CUSTOM_LAST_LBA" ]; then
+            echo "Overriding [userdata] LBA bounds with real 1TB tablet GPT values: $CUSTOM_FIRST_LBA..$CUSTOM_LAST_LBA (sector $INPUT_LBA_BYTES)"
+            python3 - <<'PY'
+          import json, os, re, tomllib
+          from pathlib import Path
+
+          first_lba = int(os.environ['CUSTOM_FIRST_LBA'])
+          last_lba = int(os.environ['CUSTOM_LAST_LBA'])
+          lba_bytes = int(os.environ['INPUT_LBA_BYTES'])
+          part_gib = int(os.environ['MACOS_PARTITION_GIB'])
+
+          if last_lba < first_lba:
+              raise SystemExit(f"Invalid LBA range: {first_lba}..{last_lba}")
+          actual_bytes = (last_lba - first_lba + 1) * lba_bytes
+          expected_bytes = part_gib * (1 << 30)
+          if actual_bytes < expected_bytes:
+              raise SystemExit(f"Real LBA span {actual_bytes} B < requested {expected_bytes} B")
+
+          board_path = Path('device/board.toml')
+          lines = board_path.read_text(encoding='utf-8').splitlines(keepends=True)
+          section = None
+          out = []
+          for raw in lines:
+              body = raw.rstrip('\r\n')
+              nl = raw[len(body):]
+              s = body.strip()
+              if s.startswith('[') and s.endswith(']'):
+                  section = s.strip('[]"')
+              if section == 'userdata':
+                  if re.match(r'^\s*"?first_lba"?\s*=', body):
+                      body = f'"first_lba" = {first_lba}'
+                  elif re.match(r'^\s*"?last_lba"?\s*=', body):
+                      body = f'"last_lba" = {last_lba}'
+                  elif re.match(r'^\s*"?lba_bytes"?\s*=', body):
+                      body = f'"lba_bytes" = {lba_bytes}'
+              out.append(body + nl)
+          board_text = ''.join(out)
+          tomllib.loads(board_text)
+          board_path.write_text(board_text, encoding='utf-8')
+
+          rep_path = Path(os.environ['RUNNER_TEMP']) / 'unixnu-patch.json'
+          rep = json.loads(rep_path.read_text(encoding='utf-8'))
+          rep['unixnu_first_lba'] = first_lba
+          rep['unixnu_last_lba'] = last_lba
+          rep['lba_bytes'] = lba_bytes
+          rep['custom_lba_override'] = True
+          rep_path.write_text(json.dumps(rep, indent=2) + '\n', encoding='utf-8')
+          print(f'Overridden board.toml [userdata] to {first_lba}..{last_lba} ({actual_bytes/(1<<30):.2f} GiB)')
+          PY
+          fi
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode found" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+
+      - name: Install tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            RUST_CHANNEL=$(python3 -c "import tomllib; print(tomllib.load(open('NativeMetal/rust-toolchain.toml','rb')).get('toolchain',{}).get('channel','stable'))")
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 1; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy llvm-objdump; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t" >&2; exit 1; }
+          done
+
+      - name: Platform seed & cache restore
+        id: seed-key
+        env:
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
+          [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]] || { echo "Invalid seed: $SEED" >&2; exit 1; }
+          python3 - "$SEED" <<'PY'
+          import hashlib, os, sys
+          seed = sys.argv[1].lower()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('seed=' + seed + '\n')
+              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+          PY
+
+      - uses: actions/cache/restore@v4
+        id: data-cache
+        with:
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ inputs.page_size }}-${{ steps.dualpatches.outputs.partition_gib }}gi-${{ steps.dualpatches.outputs.data_gib }}d
+
+      - name: Package official UniXNU-sheng boot & payload
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ steps.dualpatches.outputs.data_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+          INIT_DATA: ${{ inputs.init_data }}
+          OS_PROFILE: ${{ inputs.os }}
+          PAGE_SIZE: ${{ inputs.page_size }}
+          RAM_TARGET: ${{ inputs.ram }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD secret not set; default login is unixnu / password (change after first login)."
+          fi
+          args=(
+            --os "$OS_PROFILE"
+            --page-size "$PAGE_SIZE"
+            --ram "$RAM_TARGET"
+            --gpu-backend native
+            --unixnu ../UniXNU
+            --uefi ../uefi-sheng
+          )
+          if [ "$INIT_DATA" = "true" ]; then
+            args+=(--init-data)
+          fi
+          scripts/package.sh "${args[@]}"
+
+      - name: Build DualBooter combined boot image
+        env:
+          WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          PATCH_REPORT: ${{ runner.temp }}/unixnu-patch.json
+          STOCK_BOOT_URL: ${{ inputs.stock_boot_url }}
+          STOCK_BOOT_SHA256: ${{ inputs.stock_boot_sha256 }}
+        run: |
+          if [ -n "$STOCK_BOOT_URL" ]; then
+            echo "Using custom stock boot.img from stock_boot_url"
+            STOCK_BOOT="$RUNNER_TEMP/custom-stock-boot.img"
+            curl -fL "$STOCK_BOOT_URL" -o "$STOCK_BOOT"
+            if [ -n "$STOCK_BOOT_SHA256" ]; then
+              echo "$STOCK_BOOT_SHA256  $STOCK_BOOT" | shasum -a 256 -c -
+            fi
+          else
+            STOCK_BOOT="device/.cache/firmware/sheng/porting-inputs/boot.img"
+            if [ ! -f "$STOCK_BOOT" ]; then
+              STOCK_BOOT=$(find device/.cache/firmware -name boot.img -print -quit 2>/dev/null || true)
+            fi
+          fi
+          [ -f "$STOCK_BOOT" ] || { echo "stock boot.img not found" >&2; exit 1; }
+          echo "STOCK_BOOT=$STOCK_BOOT"
+
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          make -C . selector LLVM_BIN="$LLVM_BIN" AARCH64_CC="$LLVM_BIN/clang"
+          python3 tools/build_dualboot_images.py \
+            --boot-dir "$WORK_DIR/boot" \
+            --stock-boot "$STOCK_BOOT" \
+            --selector firmware/selector/build/selector.bin \
+            --output-dir dualboot-images \
+            --patch-report "$PATCH_REPORT"
+
+          # Also include official boot-16gb.img, selector.bin, and patch report for local China 306 repacking
+          cp firmware/selector/build/selector.bin dualboot-images/selector.bin
+          cp "$PATCH_REPORT" dualboot-images/unixnu-patch.json
+          cp "$WORK_DIR"/boot/boot-*.img dualboot-images/ 2>/dev/null || cp "$WORK_DIR"/boot/boot.img dualboot-images/
+          ls -lh dualboot-images/
+          (cd dualboot-images && shasum -a 256 * > SHA256SUMS.txt)
+
+      - name: Save Data seed backup
+        if: always() && hashFiles('UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: installation-seed-macos-16k
+          retention-days: 14
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+
+      - name: Upload dualboot boot images (16GB)
+        uses: actions/upload-artifact@v4
+        with:
+          name: dualboot-images-macos-16gb
+          retention-days: 14
+          if-no-files-found: error
+          path: dualboot-images/
